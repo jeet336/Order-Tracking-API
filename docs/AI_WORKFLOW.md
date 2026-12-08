@@ -126,3 +126,35 @@ Problems 7–9 passed every automated test. They only showed up when running the
 - **Drift test mutation:** added `returned` to the DB domain in the test DB → drift test fails (exit 1); schema restored with the migrations → passes.
 - **Seed regression check:** rebuilt the dev DB from zero and re-seeded with the new code → every order routed to exactly the same warehouse as the old hand-written data (diff empty); counts 3/20/27/68; second run inserts 0.
 - `npm test` 174/174, `test:coverage` (src/domain 100% lines/branches/functions/statements), `typecheck`, `lint`, `build`: all exit 0 with `pipefail`.
+
+---
+
+## Phase 4: API
+
+**Asked for:** all endpoints with validation, the standard error format, transactions for transitions, idempotency, cursor pagination and OpenAPI docs; verified by a manual walk-through against the seeded DB. Also: write up row locking, idempotency-in-one-transaction and cursor precision in `LEARNING_NOTES.md` when implemented.
+
+**Agent built:** Zod schemas (requests strict, responses validated) → routes → services (transactions, idempotency, locking) → repositories (all SQL); a central error handler; `withTransaction` helper (the seed now uses it too); pool safety timeouts; Swagger UI at `/docs` generated from the same schemas.
+
+**What went wrong, and how it was caught:**
+
+| #   | Problem                                                                                                                                                                                     | How it was caught                                                               | Fix                                                                                          |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| 1   | `Content-Type: text/plain` got a confusing 400 ("expected object, received string") instead of 415: Fastify parses text bodies by default                                                   | Manual walk-through                                                             | Removed the `text/plain` parser → 415 `UNSUPPORTED_MEDIA_TYPE`                               |
+| 2   | Missing fields said "Invalid input: expected string, received undefined", e.g. for a `shipToSate` typo                                                                                      | Manual walk-through (reading the actual messages)                               | Per-field messages: "shipToState is required" / "… must be a string"; same for an empty body |
+| 3   | **OpenAPI spec had broken `$ref`s**: responses pointed to `#/components/schemas/ErrorResponse`, but `components.schemas` was empty, so Swagger UI couldn't render the error format          | Inspecting `/docs/json` instead of only checking that `/docs` returned 200      | Added `transformObject: jsonSchemaTransformObject`; verified every `$ref` resolves           |
+| 4   | **The agent's first race test was wrong:** it expected exactly 1 success from 20 mixed `allocated`/`cancelled` requests, got 2, but `allocated → cancelled` is legal after `allocated` wins | Reading the resulting history (a consistent chain) instead of "fixing" the code | Redesigned the race: 20× `created → allocated` (only one can legally win)                    |
+| 5   | Unnecessary type assertion in the error handler (Fastify already types `validationContext`)                                                                                                 | `npm run lint`                                                                  | Removed the cast and the redundant lookup set                                                |
+| 6   | Not a bug, a test-design note: the first race run after removing `FOR UPDATE` still showed 1 winner (most likely before `tsx watch` finished reloading); the next runs showed 10            | Ran each scenario several times instead of once                                 | Reported as-is; Phase 5 makes these deterministic integration tests                          |
+
+**My decisions recorded:** replays return the original response snapshot (documented, not "fixed"); unknown warehouse filter is a 400, not an empty list.
+
+**Verified by (all on Node v24.23.0):**
+
+- **Manual curl walk-through** against a freshly seeded DB: every endpoint's happy path and main errors (warehouses; list + filters + lowercase filter; pagination walked 6+6+6+2 = 20 unique, newest first; get/404/non-UUID; create with normalization; replay incl. reordered keys and different case; 422; 409 duplicate, and the same key reusable after a 409; missing key, which wins over a bad body; empty items; quantity 0 + bad state together; case-insensitive duplicate SKU; unknown field; malformed JSON; 415; full transition chain; invalid transitions → 409 with event count and status unchanged; final status; cancel from picked; unknown order; bad `to`; missing `to`; unknown route).
+- **Concurrency (each run 3+ times):** same key ×20 → 1 order, 1 fresh + 19 replays; different keys, same `externalOrderId` ×20 → 1× 201, 19× 409; `created → allocated` ×20 → 1× 200, 19× 409, one event.
+- **Mutation:** removed `FOR UPDATE` → 10 successes and 10 duplicate events; restored → 1.
+- **Cursor precision:** 3 orders in one millisecond: the µs cursor returns all; a Date-based cursor skips 2.
+- **Docs:** `/docs` 200; spec lists 6 paths with their response codes, the required `idempotency-key` header, `additionalProperties: false`, limit max/default; every `$ref` resolves.
+- **Logs:** 7,001 lines from the walk-through and races, 0 ERROR, 0 responses with status 500; business events carry `reqId`, `orderId`, `from`/`to`.
+- **Built server** (`node dist/server.js`): endpoints and `/docs` respond; SIGTERM → exit 0.
+- `npm test` 174/174 (existing suite still green), `typecheck`, `lint`, `build`: exit 0. Project-wide line coverage is **43.6%**: the new API code has no automated tests yet; that's Phase 5 (enforced 80%). `src/domain` stays at 100%.

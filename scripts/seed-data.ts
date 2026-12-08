@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { assertTransition, INITIAL_STATUS, type OrderStatus } from '../src/domain/orderStatus.js';
 import { routeWarehouse, type WarehouseCode } from '../src/domain/routing.js';
+import { withTransaction } from '../src/db/transaction.js';
 
 /**
  * Seed data: 3 warehouses and 20 realistic orders.
@@ -169,10 +170,7 @@ export interface SeedResult {
  * external_order_id already exists (ON CONFLICT DO NOTHING).
  */
 export async function seedDatabase(pool: pg.Pool, now = new Date()): Promise<SeedResult> {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-
+  return withTransaction(pool, async (client) => {
     const warehouseIds = new Map<string, number>();
     for (const w of SEED_WAREHOUSES) {
       const { rows } = await client.query<{ id: number }>(
@@ -225,16 +223,10 @@ export async function seedDatabase(pool: pg.Pool, now = new Date()): Promise<See
       ordersInserted++;
     }
 
-    await client.query('COMMIT');
     return {
       warehouses: warehouseIds.size,
       ordersInserted,
       ordersSkipped: SEED_ORDERS.length - ordersInserted,
     };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

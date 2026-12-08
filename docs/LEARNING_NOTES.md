@@ -205,4 +205,81 @@ The trap: `value in TRANSITIONS` looks like a fine check, but `in` also sees **i
 
 ---
 
-_Planned for Phase 4, written when implemented: row locking with `SELECT ... FOR UPDATE`, idempotency inside one transaction, and the cursor timestamp-precision gotcha._
+## Phase 4: API
+
+### 1. Row locking with `SELECT ... FOR UPDATE`
+
+**The problem.** A transition is "read the status, check the rule, write the new status". If two requests do that at the same moment, both read `created`, both decide `created → allocated` is legal, and both write. That's like two warehouse workers both confirming the same pick.
+
+**The fix.** Inside the transaction we read with `SELECT status FROM orders WHERE id = $1 FOR UPDATE`. That **locks the row** until our transaction ends. A second request for the same order waits at that line; when it continues, it sees the status the first one committed (`allocated`), and the rule check correctly rejects it with 409. Other orders aren't affected: the lock is per row.
+
+**Proven here, not just claimed:**
+
+| 20 simultaneous `created → allocated` | with `FOR UPDATE` | without (mutation) |
+| ------------------------------------- | ----------------- | ------------------ |
+| successful responses                  | 1                 | 10                 |
+| `created → allocated` events written  | 1                 | 10                 |
+
+Database constraints didn't catch it, because every duplicate event is a valid row on its own. Only the lock serializes the requests. We also set `lock_timeout = 5s`, so a request never waits forever behind a stuck transaction.
+
+> **Q: Two requests try to change the same order's status at the same time. What happens in your API?**
+> A: Each runs in a transaction that first does `SELECT … FOR UPDATE` on the order row. The second request blocks until the first commits, then re-reads the latest status and validates its transition against that, so you get one success and a clean 409, never two conflicting writes. The alternative is **optimistic locking**: a `version` column and `UPDATE … WHERE id = $1 AND version = $2`, where 0 rows updated means someone else won and you retry. Pessimistic locking (`FOR UPDATE`) fits here because transitions are short and conflicts on one order are rare but must never both win.
+
+### 2. Idempotency inside one transaction
+
+**The problem.** Networks fail _after_ the server did the work: the client times out, retries, and without protection creates a second order. The client sends an `Idempotency-Key` (e.g. a UUID) and reuses it on every retry of the same logical request.
+
+**How it works, all in ONE transaction:**
+
+1. `INSERT INTO idempotency_keys (key, request_hash) … ON CONFLICT DO NOTHING`, which **claims** the key.
+2. If the key already existed: same body fingerprint → return the **stored** response (header `Idempotent-Replayed: true`); different body → **422**.
+3. Otherwise create the order, items and first event, store the response on the key row, and commit.
+
+**Why one transaction matters:** the key and the order commit together, or neither does. If creating the order fails (e.g. duplicate `externalOrderId` → 409), the key claim rolls back too, so the client can fix the problem and retry with the same key. **Why it's safe under concurrency:** if two requests with the same key arrive together, the second one's `INSERT` **waits** on the unique index until the first commits, then sees the key and replays. Proven: 20 simultaneous identical requests → 1 order, 1 fresh response, 19 replays with the same id.
+
+Details worth knowing: the fingerprint is SHA-256 of the **validated** body with keys sorted, so key order and `tx`/`TX` don't count as "different". A replay returns the **original response snapshot** (e.g. `status: created`), even if the order has moved on since. That's what "repeat the same response" means.
+
+> **Q: How would you make a "create payment / create order" endpoint safe to retry?**
+> A: Require an idempotency key. Store key, request fingerprint and response in the same database transaction as the business write. On a repeat: same fingerprint → return the stored response; different fingerprint → reject (422). Rely on a unique constraint on the key, not a "check then insert" in code, so concurrent duplicates serialize. Expire keys after a retention window (e.g. 24h).
+
+### 3. The cursor timestamp-precision trap
+
+**The problem.** Pagination uses the last row's `(created_at, id)` as the cursor: "give me rows older than this". Postgres stores `created_at` with **microseconds** (`12:00:00.123900`), but a JavaScript `Date` only holds **milliseconds**. If the cursor goes through a `Date`, it becomes `12:00:00.123000`, and "older than .123000" **jumps over every row in that same millisecond**.
+
+**Proven here:** three orders inside one millisecond, paged one at a time:
+
+```
+µs cursor (what we built):   P-1 → P-2 → P-3 → P-4
+ms cursor (via JS Date):     P-1 → P-4          ← P-2 and P-3 silently vanish
+```
+
+No error, no warning: orders just never appear in the list. **The fix:** the query also returns `to_char(created_at AT TIME ZONE 'UTC', '…US"Z"')`, the exact timestamp as text, and the cursor carries that string. It never passes through `Date`. The cursor is base64url-encoded so clients treat it as opaque. (The `createdAt` shown _in_ responses is milliseconds, which is fine for display.)
+
+> **Q: Your paginated list sometimes misses records, but only under load. What could cause it?**
+> A: Classic causes: (1) `OFFSET` pagination while rows are inserted or deleted between pages, so rows shift; (2) keyset pagination on a non-unique column without a tie-breaker; (3) **precision loss in the cursor**, e.g. a microsecond timestamp rounded to milliseconds by the client language, which skips rows created in the same millisecond. That's why it only happens under load. Fix: keyset on `(created_at, id)` and keep the cursor value at full precision.
+
+### 4. One schema for validation, types and docs
+
+Each request and response shape is one Zod schema. `fastify-type-provider-zod` uses it to **validate** requests (400 with field-level `details`), to give handlers **TypeScript types** (`request.body.items` is typed), to **validate responses** (a response that doesn't match its schema is a 500, so we can't leak a column by accident), and to **generate the OpenAPI docs** at `/docs`. One source, so the docs can't drift from what the code does.
+
+Request objects are **strict**: an unknown field like `shipToSate` is a 400 ("Unrecognized key") instead of being silently ignored, which would have turned a typo into a confusing "shipToState is required".
+
+> **Q: How do you keep API documentation accurate?**
+> A: Generate it from the same schemas that validate requests and responses, so they can't diverge. Then check the generated spec itself: we found the spec had **broken `$ref`s** (named schemas weren't published under `components`) and fixed it by verifying that every reference resolves.
+
+### 5. Mapping errors in one place
+
+Every failure becomes `{ "error": { "code", "message", "details?" } }` in **one** error handler:
+
+- schema validation → 400 `VALIDATION_ERROR`;
+- `InvalidTransitionError` → 409 `INVALID_TRANSITION`;
+- unique violation on `orders_external_order_id_key` → 409 `DUPLICATE_ORDER`;
+- Fastify's own errors → readable codes (`UNSUPPORTED_MEDIA_TYPE`, not `FST_ERR_…`);
+- anything unexpected → 500 `INTERNAL_ERROR`, fully logged, and **nothing internal** in the response.
+
+The domain and repositories never think about HTTP status codes.
+
+> **Q: How do you avoid leaking internals (stack traces, SQL) in API errors?**
+> A: One central error handler with an allow-list: known errors map to safe codes and messages; everything else becomes a generic 500 while the full error goes to the logs with the request id. Clients get the `x-request-id` to quote to support.
+
+---
