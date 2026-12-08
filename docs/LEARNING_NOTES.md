@@ -152,4 +152,57 @@ Two things to know:
 
 ---
 
+## Phase 3: Domain logic
+
+### 1. Pure functions: the "functional core"
+
+A **pure function** depends only on its inputs and has no side effects: no database, no network, no clock, no logging. `routeWarehouse('TX')` returns `'DAL'` every time, anywhere. That's why 134 unit tests run in milliseconds with no setup, and why a failure points straight at the rule that's wrong.
+
+The pattern is called **functional core, imperative shell**: business rules live in pure functions (`src/domain`), and the "shell" (routes, services, repositories) does the I/O and calls them. The domain doesn't even know HTTP exists: it throws `InvalidTransitionError`, and the API layer decides that means `409`.
+
+> **Q: Why keep business rules out of route handlers?**
+> A: Rules in handlers can only be tested through HTTP and a database: slow, lots of setup, and failures are ambiguous. Pure functions can be tested exhaustively (we test all 49 status pairs) and reused anywhere: the seed script uses the same `routeWarehouse` and `assertTransition` as the API will. If the rules change, there's one place to edit.
+
+### 2. `as const`, derived types, and exhaustive `Record`s
+
+```ts
+export const ORDER_STATUSES = ['created', 'allocated', /* ... */ 'cancelled'] as const;
+export type OrderStatus = (typeof ORDER_STATUSES)[number]; // 'created' | 'allocated' | ...
+const TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = { created: [...], /* ... */ };
+```
+
+- `as const` keeps the exact string values instead of widening them to `string[]`.
+- `(typeof X)[number]` turns the array into a union type, so the list is written **once** and the type follows.
+- `Record<OrderStatus, …>` requires a key for **every** status. We proved it: adding `'returned'` to the list made `tsc` fail with `TS2741: Property 'returned' is missing`. The compiler forces you to decide the new status's transitions.
+
+> **Q: How do you make sure that adding a new enum value can't be forgotten somewhere?**
+> A: Derive the type from one list, and use exhaustive structures such as `Record<Union, …>`, or a `switch` with a `never` check in the `default` branch, so the compiler flags every place that needs updating. Across a boundary the compiler can't see (here, the Postgres `order_status` domain), add a **drift test** that compares the two lists.
+
+### 3. Type guards, and the `in` trap
+
+TypeScript types disappear at runtime. A JSON body is just `unknown` until you check it. A **type guard** is a function that returns `value is OrderStatus`; after it returns true, TypeScript treats the value as that type.
+
+The trap: `value in TRANSITIONS` looks like a fine check, but `in` also sees **inherited** properties, so `'toString' in {}` is `true`. With that check, a request with `"to": "toString"` would pass validation and then crash. Our guard checks the explicit list, and a mutation test proved the `in` version fails 5 tests.
+
+> **Q: What's wrong with `if (key in obj)` or `obj[key]` for user-supplied keys?**
+> A: Every object inherits `toString`, `constructor`, `__proto__` and so on, so `in` and bracket lookup both "find" them. That causes logic bugs and, in the worst case, prototype pollution. Check against an explicit allow-list, use `Object.hasOwn(obj, key)`, or use a `Map` / `Object.create(null)` for lookups.
+
+### 4. Table-driven tests, an independent "oracle", and mutation testing
+
+`it.each(pairs)` runs one named test per row, which is how we get 49 transition tests from a few lines. The key rule: **the expected answers are written by hand from the brief**, not computed from the code's own `TRANSITIONS` table. Otherwise a wrong table would test itself and pass.
+
+**Coverage only proves lines ran, not that results were checked.** So we did **mutation testing** by hand: introduce a bug (allow `packed → cancelled`, drop AZ from VER, skip input normalization, use `in`), and confirm tests fail. All four were caught. A real tool such as Stryker automates this.
+
+> **Q: You have 100% coverage. Are you done?**
+> A: No. Coverage says each line executed, not that a test would notice a wrong answer. A test with no assertions gives coverage too. Check test strength with mutation testing: break the code on purpose and see whether tests fail. Also make sure expected values come from the spec, not from the implementation.
+
+### 5. Custom error classes
+
+`class InvalidTransitionError extends Error` carries structured data (`from`, `to`, `allowed`) plus a readable message. Callers can `catch (err) { if (err instanceof InvalidTransitionError) … }` and build an API response from the fields instead of parsing message text. We set `this.name` so logs and stack traces show the real class name instead of a generic `Error`.
+
+> **Q: Why throw a custom error instead of returning `false` or throwing `new Error('...')`?**
+> A: A boolean loses the reason, and a plain `Error` forces callers to string-match messages, which breaks as soon as someone rewords them. A typed error carries machine-readable fields, can be mapped to an HTTP status in one place (`InvalidTransitionError` → `409`), and keeps the domain independent of HTTP.
+
+---
+
 _Planned for Phase 4, written when implemented: row locking with `SELECT ... FOR UPDATE`, idempotency inside one transaction, and the cursor timestamp-precision gotcha._

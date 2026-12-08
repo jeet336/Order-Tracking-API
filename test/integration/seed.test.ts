@@ -1,27 +1,12 @@
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type SeedResult, seedDatabase } from '../../scripts/seed-data.js';
+import { canTransition, INITIAL_STATUS, isOrderStatus } from '../../src/domain/orderStatus.js';
+import { routeWarehouse } from '../../src/domain/routing.js';
 import { createTestPool, resetDatabase } from '../helpers/testDb.js';
 
-// TEMPORARY copies of the domain rules, until Phase 3 adds the real functions.
-// Phase 3 replaces these with imports from src/domain, so the seed is checked
-// against the same rules the API uses.
-const ALLOWED_TRANSITIONS = new Set([
-  'null->created',
-  'created->allocated',
-  'allocated->picked',
-  'picked->packed',
-  'packed->shipped',
-  'shipped->delivered',
-  'created->cancelled',
-  'allocated->cancelled',
-  'picked->cancelled',
-]);
-function documentedRoute(state: string): string {
-  if (['TX', 'OK', 'LA'].includes(state)) return 'DAL';
-  if (['CA', 'NV', 'AZ'].includes(state)) return 'VER';
-  return 'OHI';
-}
+// The seed is checked against the SAME rules the API uses. (The rules themselves
+// are verified independently, against the brief, in test/unit.)
 
 interface OrderRow {
   id: string;
@@ -109,11 +94,11 @@ describe('seed', () => {
   it('exercises every routing rule, and every order follows it', () => {
     const states = new Set(orders.map((o) => o.ship_to_state));
     for (const s of ['TX', 'OK', 'LA', 'CA', 'NV', 'AZ']) expect(states).toContain(s);
-    expect([...states].some((s) => documentedRoute(s) === 'OHI')).toBe(true);
+    expect([...states].some((s) => routeWarehouse(s) === 'OHI')).toBe(true);
 
     for (const o of orders) {
       expect(`${o.external_order_id}: ${o.warehouse}`).toBe(
-        `${o.external_order_id}: ${documentedRoute(o.ship_to_state)}`,
+        `${o.external_order_id}: ${routeWarehouse(o.ship_to_state)}`,
       );
     }
   });
@@ -132,16 +117,17 @@ describe('seed', () => {
       const label = order.external_order_id;
 
       expect(history.length, label).toBeGreaterThan(0);
-      expect(history[0], label).toMatchObject({ from_status: null, to_status: 'created' });
+      expect(history[0], label).toMatchObject({ from_status: null, to_status: INITIAL_STATUS });
 
       history.forEach((e, i) => {
-        expect(
-          ALLOWED_TRANSITIONS.has(`${e.from_status}->${e.to_status}`),
-          `${label}: ${e.from_status}->${e.to_status}`,
-        ).toBe(true);
         if (i > 0) {
           const prev = history[i - 1]!;
           expect(e.from_status, `${label}: chain broken at event ${i}`).toBe(prev.to_status);
+          const from = e.from_status ?? '';
+          expect(
+            isOrderStatus(from) && isOrderStatus(e.to_status) && canTransition(from, e.to_status),
+            `${label}: ${e.from_status} -> ${e.to_status} is not an allowed transition`,
+          ).toBe(true);
           expect(
             e.created_at.getTime(),
             `${label}: event ${i} out of time order`,

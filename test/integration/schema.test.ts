@@ -6,6 +6,7 @@
  */
 import type pg from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { ORDER_STATUSES } from '../../src/domain/orderStatus.js';
 import { createTestPool, resetDatabase } from '../helpers/testDb.js';
 
 // Postgres error codes (SQLSTATE)
@@ -323,5 +324,21 @@ describe('idempotency_keys', () => {
       UNIQUE_VIOLATION,
       'idempotency_keys_pkey',
     );
+  });
+});
+
+describe('database vs TypeScript drift', () => {
+  // The status list lives in two places: the order_status domain (SQL) and
+  // ORDER_STATUSES (TypeScript). No compiler checks across that boundary, so this test does.
+  it('the order_status domain allows exactly ORDER_STATUSES, in the same order', async () => {
+    const { rows } = await pool.query<{ def: string }>(
+      `SELECT pg_get_constraintdef(c.oid) AS def
+       FROM pg_constraint c JOIN pg_type t ON t.oid = c.contypid
+       WHERE t.typname = 'order_status' AND c.conname = 'order_status_valid'`,
+    );
+    // e.g. CHECK ((VALUE = ANY (ARRAY['created'::text, 'allocated'::text, ...])))
+    const dbValues = [...rows[0]!.def.matchAll(/'([^']+)'::text/g)].map((m) => m[1]);
+
+    expect(dbValues).toEqual([...ORDER_STATUSES]);
   });
 });

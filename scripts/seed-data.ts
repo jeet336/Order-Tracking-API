@@ -1,4 +1,6 @@
 import type pg from 'pg';
+import { assertTransition, INITIAL_STATUS, type OrderStatus } from '../src/domain/orderStatus.js';
+import { routeWarehouse, type WarehouseCode } from '../src/domain/routing.js';
 
 /**
  * Seed data: 3 warehouses and 20 realistic orders.
@@ -12,13 +14,13 @@ import type pg from 'pg';
  * Each order gets a full event history that only uses allowed transitions:
  * NULL -> created -> allocated -> ... up to its current status.
  *
- * NOTE: the warehouse per order is written out here as data. Phase 3 adds the
- * routing function; the seed test checks this data against the documented rule.
+ * The warehouse is NOT written per order: it comes from routeWarehouse(), and every
+ * step of each history is checked with assertTransition(), so the seed uses the
+ * exact same rules as the API and can never write an impossible history.
  */
 
-type Status = 'created' | 'allocated' | 'picked' | 'packed' | 'shipped' | 'delivered' | 'cancelled';
+type Status = OrderStatus;
 type CancellableFrom = 'created' | 'allocated' | 'picked';
-type WarehouseCode = 'DAL' | 'VER' | 'OHI';
 
 export const SEED_WAREHOUSES = [
   { code: 'DAL', name: 'Dallas Fulfillment Center', state: 'TX' },
@@ -30,7 +32,6 @@ interface SeedOrder {
   externalOrderId: string;
   customerName: string;
   shipToState: string;
-  warehouse: WarehouseCode;
   status: Status;
   /** Only for cancelled orders: the status it was cancelled from. */
   cancelledFrom?: CancellableFrom;
@@ -42,48 +43,48 @@ interface SeedOrder {
 
 // prettier-ignore
 export const SEED_ORDERS: readonly SeedOrder[] = [
-  { externalOrderId: 'WEB-100231', customerName: 'Maria Gonzalez', shipToState: 'TX', warehouse: 'DAL', status: 'delivered', placedHoursAgo: 288,
+  { externalOrderId: 'WEB-100231', customerName: 'Maria Gonzalez', shipToState: 'TX', status: 'delivered', placedHoursAgo: 288,
     items: [{ sku: 'TEE-ORG-BLK-M', quantity: 2 }, { sku: 'MUG-CER-12OZ', quantity: 1 }] },
-  { externalOrderId: 'WEB-100232', customerName: 'James Whitfield', shipToState: 'OK', warehouse: 'DAL', status: 'shipped', placedHoursAgo: 72,
+  { externalOrderId: 'WEB-100232', customerName: 'James Whitfield', shipToState: 'OK', status: 'shipped', placedHoursAgo: 72,
     items: [{ sku: 'HOODIE-GRY-L', quantity: 1 }] },
-  { externalOrderId: 'WEB-100233', customerName: 'Danielle Fontenot', shipToState: 'LA', warehouse: 'DAL', status: 'picked', placedHoursAgo: 24,
+  { externalOrderId: 'WEB-100233', customerName: 'Danielle Fontenot', shipToState: 'LA', status: 'picked', placedHoursAgo: 24,
     items: [{ sku: 'CANDLE-SOY-8OZ', quantity: 3 }, { sku: 'TOTE-CNV-NAT', quantity: 1 }] },
-  { externalOrderId: 'WEB-100234', customerName: 'Kevin Tran', shipToState: 'CA', warehouse: 'VER', status: 'delivered', placedHoursAgo: 216,
+  { externalOrderId: 'WEB-100234', customerName: 'Kevin Tran', shipToState: 'CA', status: 'delivered', placedHoursAgo: 216,
     items: [{ sku: 'BOTTLE-SS-750', quantity: 2 }] },
-  { externalOrderId: 'WEB-100235', customerName: 'Aisha Rahman', shipToState: 'NV', warehouse: 'VER', status: 'packed', placedHoursAgo: 26,
+  { externalOrderId: 'WEB-100235', customerName: 'Aisha Rahman', shipToState: 'NV', status: 'packed', placedHoursAgo: 26,
     items: [{ sku: 'SOCK-WOOL-3PK', quantity: 2 }, { sku: 'CAP-NAVY-OS', quantity: 1 }] },
-  { externalOrderId: 'WEB-100236', customerName: 'Luis Ortega', shipToState: 'AZ', warehouse: 'VER', status: 'allocated', placedHoursAgo: 12,
+  { externalOrderId: 'WEB-100236', customerName: 'Luis Ortega', shipToState: 'AZ', status: 'allocated', placedHoursAgo: 12,
     items: [{ sku: 'JOURNAL-A5-DOT', quantity: 4 }] },
-  { externalOrderId: 'WEB-100237', customerName: 'Hannah Becker', shipToState: 'NY', warehouse: 'OHI', status: 'created', placedHoursAgo: 2,
+  { externalOrderId: 'WEB-100237', customerName: 'Hannah Becker', shipToState: 'NY', status: 'created', placedHoursAgo: 2,
     items: [{ sku: 'TEE-ORG-WHT-S', quantity: 1 }] },
-  { externalOrderId: 'WEB-100238', customerName: 'Marcus Johnson', shipToState: 'OH', warehouse: 'OHI', status: 'shipped', placedHoursAgo: 48,
+  { externalOrderId: 'WEB-100238', customerName: 'Marcus Johnson', shipToState: 'OH', status: 'shipped', placedHoursAgo: 48,
     items: [{ sku: 'MUG-CER-12OZ', quantity: 2 }, { sku: 'CANDLE-SOY-8OZ', quantity: 1 }] },
-  { externalOrderId: 'WEB-100239', customerName: 'Priya Patel', shipToState: 'FL', warehouse: 'OHI', status: 'cancelled', cancelledFrom: 'created',
+  { externalOrderId: 'WEB-100239', customerName: 'Priya Patel', shipToState: 'FL', status: 'cancelled', cancelledFrom: 'created',
     cancelReason: 'Customer requested cancellation', placedHoursAgo: 120,
     items: [{ sku: 'TOTE-CNV-NAT', quantity: 2 }] },
-  { externalOrderId: 'WEB-100240', customerName: 'Ethan Clarke', shipToState: 'WA', warehouse: 'OHI', status: 'allocated', placedHoursAgo: 10,
+  { externalOrderId: 'WEB-100240', customerName: 'Ethan Clarke', shipToState: 'WA', status: 'allocated', placedHoursAgo: 10,
     items: [{ sku: 'HOODIE-GRY-M', quantity: 1 }] },
-  { externalOrderId: 'B2B-55012', customerName: 'Ridgeline Outdoor Supply', shipToState: 'CO', warehouse: 'OHI', status: 'delivered', placedHoursAgo: 360,
+  { externalOrderId: 'B2B-55012', customerName: 'Ridgeline Outdoor Supply', shipToState: 'CO', status: 'delivered', placedHoursAgo: 360,
     items: [{ sku: 'BOTTLE-SS-750', quantity: 48 }, { sku: 'CAP-NAVY-OS', quantity: 24 }] },
-  { externalOrderId: 'WEB-100241', customerName: 'Sofia Rossi', shipToState: 'IL', warehouse: 'OHI', status: 'picked', placedHoursAgo: 19,
+  { externalOrderId: 'WEB-100241', customerName: 'Sofia Rossi', shipToState: 'IL', status: 'picked', placedHoursAgo: 19,
     items: [{ sku: 'SOCK-WOOL-3PK', quantity: 1 }] },
-  { externalOrderId: 'WEB-100242', customerName: 'Tyrone Brooks', shipToState: 'TX', warehouse: 'DAL', status: 'cancelled', cancelledFrom: 'allocated',
+  { externalOrderId: 'WEB-100242', customerName: 'Tyrone Brooks', shipToState: 'TX', status: 'cancelled', cancelledFrom: 'allocated',
     cancelReason: 'Payment authorization failed', placedHoursAgo: 96,
     items: [{ sku: 'PHONECASE-15-CLR', quantity: 1 }] },
-  { externalOrderId: 'WEB-100243', customerName: 'Emily Nguyen', shipToState: 'CA', warehouse: 'VER', status: 'created', placedHoursAgo: 1,
+  { externalOrderId: 'WEB-100243', customerName: 'Emily Nguyen', shipToState: 'CA', status: 'created', placedHoursAgo: 1,
     items: [{ sku: 'TEE-ORG-BLK-L', quantity: 3 }] },
-  { externalOrderId: 'WEB-100244', customerName: 'Robert Kim', shipToState: 'GA', warehouse: 'OHI', status: 'packed', placedHoursAgo: 29,
+  { externalOrderId: 'WEB-100244', customerName: 'Robert Kim', shipToState: 'GA', status: 'packed', placedHoursAgo: 29,
     items: [{ sku: 'JOURNAL-A5-DOT', quantity: 2 }, { sku: 'MUG-CER-12OZ', quantity: 1 }] },
-  { externalOrderId: 'WEB-100245', customerName: 'Olivia Martinez', shipToState: 'AZ', warehouse: 'VER', status: 'shipped', placedHoursAgo: 60,
+  { externalOrderId: 'WEB-100245', customerName: 'Olivia Martinez', shipToState: 'AZ', status: 'shipped', placedHoursAgo: 60,
     items: [{ sku: 'CANDLE-SOY-8OZ', quantity: 6 }] },
-  { externalOrderId: 'WEB-100246', customerName: 'Daniel Okafor', shipToState: 'MA', warehouse: 'OHI', status: 'cancelled', cancelledFrom: 'picked',
+  { externalOrderId: 'WEB-100246', customerName: 'Daniel Okafor', shipToState: 'MA', status: 'cancelled', cancelledFrom: 'picked',
     cancelReason: 'Address failed carrier validation', placedHoursAgo: 144,
     items: [{ sku: 'HOODIE-GRY-XL', quantity: 1 }] },
-  { externalOrderId: 'B2B-55013', customerName: 'Lone Star Gift Co.', shipToState: 'TX', warehouse: 'DAL', status: 'allocated', placedHoursAgo: 14,
+  { externalOrderId: 'B2B-55013', customerName: 'Lone Star Gift Co.', shipToState: 'TX', status: 'allocated', placedHoursAgo: 14,
     items: [{ sku: 'TOTE-CNV-NAT', quantity: 36 }] },
-  { externalOrderId: 'WEB-100247', customerName: 'Grace Liu', shipToState: 'PA', warehouse: 'OHI', status: 'created', placedHoursAgo: 0.5,
+  { externalOrderId: 'WEB-100247', customerName: 'Grace Liu', shipToState: 'PA', status: 'created', placedHoursAgo: 0.5,
     items: [{ sku: 'BOTTLE-SS-750', quantity: 1 }] },
-  { externalOrderId: 'WEB-100248', customerName: 'Samuel Reyes', shipToState: 'LA', warehouse: 'DAL', status: 'picked', placedHoursAgo: 36,
+  { externalOrderId: 'WEB-100248', customerName: 'Samuel Reyes', shipToState: 'LA', status: 'picked', placedHoursAgo: 36,
     items: [{ sku: 'CAP-NAVY-OS', quantity: 2 }, { sku: 'TEE-ORG-BLK-M', quantity: 1 }] },
 ];
 
@@ -118,7 +119,7 @@ export function historyFor(order: SeedOrder, now: Date): SeedEvent[] {
   const path: Status[] = HAPPY_PATH.slice(0, HAPPY_PATH.indexOf(target) + 1);
   const notes: Record<Status, string> = {
     created: 'Order received',
-    allocated: `Inventory reserved at ${order.warehouse}`,
+    allocated: `Inventory reserved at ${routeWarehouse(order.shipToState)}`,
     picked: 'Picked',
     packed: 'Packed and labeled',
     shipped: 'Handed to carrier',
@@ -140,6 +141,12 @@ export function historyFor(order: SeedOrder, now: Date): SeedEvent[] {
       at: new Date(placedAt + (HOURS_TO_REACH[target] + 2) * 3_600_000),
     });
   }
+
+  // Validate the history with the real state machine.
+  if (events[0]?.from !== null || events[0].to !== INITIAL_STATUS) {
+    throw new Error(`${order.externalOrderId}: history must start with NULL -> ${INITIAL_STATUS}`);
+  }
+  for (const e of events.slice(1)) assertTransition(e.from!, e.to);
 
   const last = events.at(-1);
   if (last && last.at > now) {
@@ -194,7 +201,7 @@ export async function seedDatabase(pool: pg.Pool, now = new Date()): Promise<See
           order.customerName,
           order.shipToState,
           order.status,
-          warehouseIds.get(order.warehouse),
+          warehouseIds.get(routeWarehouse(order.shipToState)),
           first.at,
           last.at,
         ],

@@ -97,3 +97,32 @@ Problems 7–9 passed every automated test. They only showed up when running the
 - **Constraint tests** assert SQLSTATE **and** constraint name: duplicate `external_order_id`, quantity 0 and negative, duplicate SKU, invalid status (orders and events), item for a missing order, NULL `from_status` on a non-initial event, second initial event, no-op event, ON DELETE RESTRICT/CASCADE, idempotency checks.
 - **Indexes:** `EXPLAIN` shows `Index Only Scan Backward` with the cursor condition inside `Index Cond`.
 - `npm test` 48/48, `typecheck`, `lint`, `build`: all exit 0 with `pipefail`.
+
+---
+
+## Phase 3: Domain logic
+
+**Asked for:** the state machine and warehouse routing as pure functions with full unit tests (all 49 status pairs; every mapped state, the fallback, lowercase input), 100% coverage of `src/domain`, and the seed test switched from its temporary rule copies to the real functions.
+
+**Agent built:** `orderStatus.ts` (frozen transition table, `canTransition` / `assertTransition` / `allowedNextStatuses` / `isTerminal` / `isOrderStatus`, `InvalidTransitionError`), `routing.ts` (`routeWarehouse`, which throws `UnknownStateError` for non-US-state input), `usStates.ts` (50 states + DC); 126 new unit tests; a DB-vs-TypeScript drift test; coverage with an enforced 100% threshold on `src/domain`. The seed now computes warehouses with `routeWarehouse()` and checks every history step with `assertTransition()`.
+
+**Design choices the agent proposed** (in DECISIONS.md section 10): the domain throws domain errors, not HTTP errors; routing rejects unknown states instead of defaulting them to OHI.
+
+**What went wrong or needed checking:**
+
+| #   | Issue                                                                                                                                                  | How it was caught                                           | Outcome                                                                                                                                                                                   |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The coverage table didn't list `src/domain` at all, so the 100% threshold might have been **passing vacuously** (matching zero files)                  | Agent noticed the missing rows instead of trusting "exit 0" | Not a bug: the text reporter hides files at 100%. Confirmed via the JSON summary that all 3 domain files are measured at 100%. Set `skipFull: false` so the table always shows every file |
+| 2   | Proving the threshold actually fails a run: the first attempt printed a blank exit code (bash's `PIPESTATUS` in zsh, the same shell mix-up as Phase 2) | Blank output instead of a number                            | Re-ran capturing `$?` directly: **exit 1** with 4 threshold errors when `orderStatus.ts` is untested                                                                                      |
+| 3   | `// prettier-ignore` had been placed _after_ the array it was meant to protect                                                                         | Agent re-checked after Prettier ran                         | It worked by accident; moved it to the documented position (before the statement)                                                                                                         |
+| 4   | Risk of **tautological tests** (expected values computed from the code under test)                                                                     | Design review before writing tests                          | Expected answers are hand-written from the brief; the seed test now checks consistency with the rules, while the rules are tested against the brief in `test/unit`                        |
+
+**Verified by (all on Node v24.23.0):**
+
+- **All 49 pairs** as named tests: 8 allowed, 41 blocked, each blocked one throwing `InvalidTransitionError` with `from`/`to`; exact error messages checked.
+- **Routing:** the 6 mapped states, 11 fallback states (including neighbours of the mapped ones), all 51 codes (3 DAL / 3 VER / 45 OHI), lowercase/whitespace input, and 9 invalid inputs (`ZZ`, `PR`, `AE`, `Texas`…) rejected.
+- **Compile-time check:** temporarily adding a `'returned'` status → `tsc` fails with `TS2741: Property 'returned' is missing`; file restored, `tsc` exit 0.
+- **Mutation testing (4 deliberate bugs, each caught, exit 1):** allow `packed → cancelled` (4 tests fail); drop AZ from VER (2); remove input normalization (5); `isOrderStatus` using `in` (5: `toString`, `__proto__`…). Source files checksum-identical afterwards.
+- **Drift test mutation:** added `returned` to the DB domain in the test DB → drift test fails (exit 1); schema restored with the migrations → passes.
+- **Seed regression check:** rebuilt the dev DB from zero and re-seeded with the new code → every order routed to exactly the same warehouse as the old hand-written data (diff empty); counts 3/20/27/68; second run inserts 0.
+- `npm test` 174/174, `test:coverage` (src/domain 100% lines/branches/functions/statements), `typecheck`, `lint`, `build`: all exit 0 with `pipefail`.
