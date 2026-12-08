@@ -16,11 +16,15 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "migrate": "tsx scripts/migrate.ts",
+    "migrate:test": "tsx scripts/migrate.ts --test",
+    "seed": "tsx scripts/seed.ts",
     "db:up": "docker compose up -d --wait",
     "db:down": "docker compose down"
   },
   "dependencies": {
     "fastify": "^5.12.8",
+    "node-pg-migrate": "^9.0.1",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
@@ -39,6 +43,7 @@
     "vitest": "^5.1.2"
   },
   "allowScripts": {
-    "esbuild": false
+    "esbuild": false,
+    "fsevents": false
   }
 }

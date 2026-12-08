@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assertTestDatabaseUrl } from '../helpers/testDb.js';
+import { assertTestDatabaseUrl } from '../../src/db/testDatabase.js';
 
 // The guard that stops tests from wiping a real database deserves its own tests.
 describe('assertTestDatabaseUrl', () => {
@@ -10,7 +10,7 @@ describe('assertTestDatabaseUrl', () => {
 
   it('rejects the development database', () => {
     expect(() => assertTestDatabaseUrl('postgres://u:p@localhost:5432/order_tracking')).toThrow(
-      /Refusing to run tests against database "order_tracking"/,
+      /Refusing to use database "order_tracking" as the test database/,
     );
   });
 

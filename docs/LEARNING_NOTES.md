@@ -87,4 +87,69 @@ Our `/health` is a **readiness** check. A production setup would add a trivial `
 
 ---
 
+## Phase 2: Data model
+
+### 1. Migrations: versioned, transactional schema changes
+
+A migration is a numbered SQL file with an **Up** part (apply the change) and a **Down** part (undo it). The table `pgmigrations` records which ones have run, so `npm run migrate` applies only the new ones. Every environment (your laptop, CI, production) reaches the same schema by replaying the same files in order.
+
+Postgres can **roll back DDL** (`CREATE TABLE`, `ALTER TABLE`…), which many databases can't. We run all pending migrations in one transaction, so a failure leaves nothing half-applied. We proved it: 5 good migrations + 1 broken → zero tables afterwards. The runner also takes an **advisory lock**, a named app-level lock in Postgres, so two deploys can't migrate at once.
+
+> **Q: How do you roll back a bad deploy that included a migration?**
+> A: Run the down migration, but only if it's safe. Dropping a column you just added is fine; reverting a migration that dropped data can't bring the data back. That's why teams prefer **expand/contract** changes: add the new column, deploy code that writes both, backfill, switch reads, then remove the old column in a later release. Each step is backward-compatible, so rolling back the code alone is enough. Our down migrations are run on every test run, so we know they work.
+
+### 2. Database constraints vs application validation
+
+Zod in the API gives **friendly 400s**. Constraints in the database are the **guarantee**. You need both, because the API isn't the only writer (scripts, manual fixes, future services), and because a check in code has a **race condition**:
+
+```
+Request A: SELECT ... WHERE external_order_id = 'X'  → none
+Request B: SELECT ... WHERE external_order_id = 'X'  → none
+Request A: INSERT 'X'  ✓
+Request B: INSERT 'X'  ✓   ← duplicate, unless a UNIQUE index stops it
+```
+
+With `UNIQUE`, request B gets error `23505`, which the API turns into `409`. Tests assert the **constraint name** (`orders_external_order_id_key`), not just "an error happened", so a test can't pass because of an unrelated error.
+
+> **Q: If you validate in the API, why also add constraints in the database?**
+> A: Three reasons. Other writers bypass the API; concurrent requests can both pass an in-code check (only a unique index serializes them); and bugs happen. Put invariants in the DB, policy (limits, allowed states, friendly messages) in code. Name the constraints so DB errors can be mapped to clean API errors.
+
+### 3. Composite indexes and keyset pagination
+
+An index on `(status, created_at, id)` is like a phone book sorted by status, then time, then id. For `WHERE status = 'shipped' ORDER BY created_at DESC, id DESC LIMIT 20`, Postgres jumps to the "shipped" section and reads 20 entries **already in order**. With `(created_at, id) < (cursor)` it starts mid-section, so page 500 costs the same as page 1. `OFFSET 10000` would read and throw away 10,000 rows.
+
+Rules of thumb:
+
+- equality columns first, sort columns after;
+- include a unique tie-breaker (`id`) because `created_at` isn't unique;
+- a B-tree can be read **backwards**, so an ascending index serves `DESC`.
+
+Check with `EXPLAIN`: we saw `Index Only Scan Backward ... Index Cond: (status = 'shipped') AND (ROW(created_at, id) < ...)`.
+
+> **Q: Your list endpoint is slow on page 1000. Why, and how do you fix it?**
+> A: It's probably `OFFSET` pagination: the DB reads and discards all earlier rows. Switch to **keyset (cursor) pagination**: `WHERE (created_at, id) < ($last_created_at, $last_id) ORDER BY created_at DESC, id DESC LIMIT n`, backed by an index on the filter columns followed by `(created_at, id)`. Confirm with `EXPLAIN` that the condition appears in `Index Cond`.
+
+### 4. Transactions, and the pool gotcha
+
+`BEGIN` … `COMMIT` makes several statements all-or-nothing; `ROLLBACK` undoes everything since `BEGIN`. The seed creates orders, items and events in one transaction: if any insert fails, nothing is written.
+
+**Gotcha with a connection pool:** a transaction belongs to **one connection**. Calling `pool.query('BEGIN')` and then `pool.query('INSERT …')` may use _two different_ connections, so the INSERT isn't in the transaction at all. That's why the seed does `const client = await pool.connect()`, runs `BEGIN`/queries/`COMMIT` on that client, and calls `client.release()` in `finally`. Forgetting `release()` leaks the connection, and after 10 leaks the pool is empty and every request hangs.
+
+> **Q: What goes wrong if you run `BEGIN` with `pool.query()`?**
+> A: Each `pool.query` can borrow a different connection. The `BEGIN` opens a transaction on connection 1 and returns it to the pool still "in transaction"; the next statement may run on connection 2 with no transaction, and a later request may pick up connection 1 and unknowingly run inside the stale transaction. Use one checked-out client for the whole transaction, and always release it in `finally`.
+
+### 5. Triggers, and `now()` being the transaction start time
+
+A **trigger** runs a function automatically on INSERT/UPDATE/DELETE. Ours sets `updated_at = now()` before every UPDATE that actually changes the row. It's correct even for manual SQL fixes, and it even overrides a stale value written by hand.
+
+Two things to know:
+
+- **`now()` returns the time the transaction started**, not the wall-clock time of the statement (that's `clock_timestamp()`). Everything in one transaction gets the same timestamp, which is why events are ordered by `id`, not `created_at`.
+- **Triggers are hidden logic.** Our own test was fooled: it back-dated `updated_at` with an UPDATE, the trigger silently reset it to `now()`, and two tests passed for the wrong reason. Only the third ("no-op update doesn't bump it") failed and exposed it. The fix was to back-date at INSERT time and assert the precondition. Then we dropped the trigger to confirm the tests fail without it (a small **mutation test**).
+
+> **Q: How do you know a test actually tests something?**
+> A: Break the code it protects and watch it fail. We dropped the `updated_at` trigger and the trigger tests went red; before the fix they would have stayed green. Also assert preconditions in setup, so a test can't pass because its starting state was already the expected end state.
+
+---
+
 _Planned for Phase 4, written when implemented: row locking with `SELECT ... FOR UPDATE`, idempotency inside one transaction, and the cursor timestamp-precision gotcha._

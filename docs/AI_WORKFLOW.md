@@ -59,3 +59,41 @@ Problems 7–9 passed every automated test. They only showed up when running the
 - Manual curl against `npm run dev`: `/health` 200 with `x-request-id` echoed; unknown route 404 in the standard error format.
 - **Outage drill:** stopped Postgres → `/health` 503, server stayed up; started Postgres → `/health` 200 with no restart.
 - Production build: `node dist/server.js` → JSON logs; `SIGTERM` → "Shutting down", exit code 0.
+
+---
+
+## Phase 2: Data model
+
+**Asked for:** migrations for all 5 tables with explicit `ON DELETE`, unique/check constraints, list and pagination indexes, a correctly maintained `updated_at`; `npm run migrate` up and down on both databases; an idempotent seed with realistic orders covering every status and routing rule; DB-level constraint tests; `DECISIONS.md` with the trade-off for each constraint. Also, first: Phase 1 quiz questions with model answers in `LEARNING_NOTES.md`.
+
+**Agent built:** 5 SQL migrations (named constraints, `order_status` domain, `updated_at` trigger, partial unique index for the initial event, 3 list indexes); a migration runner (`npm run migrate` / `migrate:test`, with `down`, `--all`, `--count`); an idempotent seed (20 orders, 27 items, 68 events); 35 new tests (constraints, trigger, ON DELETE, seed validity, migration round trip); `DECISIONS.md`.
+
+**Changes from the approved plan** (flagged to me, not done silently):
+
+- `updated_at` maintained by a **trigger** instead of application code, to meet "maintained correctly" for every writer.
+- Explicit `ON DELETE`: items **CASCADE**, events and warehouses **RESTRICT**. The plan said "no cascade"; its goal (orders with history can't be deleted) still holds.
+- `text` + CHECK instead of `char(2)`; SKUs must be uppercase so case variants can't bypass the duplicate-SKU rule.
+
+**What went wrong, and how it was caught:**
+
+| #   | Problem                                                                                                                                                                                                      | How it was caught                                                                                                                              | Fix                                                                                                                                                                                         |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | **All Phase 2 commands ran on Node 20, not 24.** The agent had dropped the `nvm use` prefix it used in Phase 1; `engines: >=24` doesn't stop `npm run`. Also found: the machine's nvm default was still `20` | Vitest crashed with `Map.groupBy is not a function` (a Node 21+ API) while printing a failure; the agent checked `node -v` instead of guessing | Added `engine-strict=true` (`.npmrc`) and a Node-version check in the test global setup (reads `.nvmrc`), proven to refuse on Node 20. **Re-ran every migration, seed and test on Node 24** |
+| 2   | **A test passed for the wrong reason.** Trigger tests back-dated `updated_at` with an UPDATE, but the trigger reset it to `now()`, so the "is bumped" tests were green trivially                             | The third trigger test ("no-op doesn't bump") failed                                                                                           | Back-date at INSERT, assert the precondition in `beforeEach`, then a **mutation check**: dropped the trigger and confirmed the tests go red                                                 |
+| 3   | Verification script bugs: `$CMD` not word-split (the shell is zsh, not bash), and a psql query that referenced a table that didn't exist yet inside a `CASE` (Postgres resolves names at planning time)      | `pipefail` turned the silent `grep` miss into exit 1 instead of a fake pass                                                                    | Rewrote the checks as bash scripts; re-ran the full round trip                                                                                                                              |
+| 4   | npm flagged **fsevents'** install script (a native rebuild)                                                                                                                                                  | npm warning                                                                                                                                    | Verified the prebuilt binary loads, then recorded `deny` (same as esbuild)                                                                                                                  |
+| 5   | Guard message said "Refusing to run tests…" when called from the migrate script                                                                                                                              | Reading output                                                                                                                                 | Neutral wording ("…as the test database")                                                                                                                                                   |
+| 6   | ESLint `no-unsafe-return`: an untyped query result in the seed test                                                                                                                                          | `npm run lint`                                                                                                                                 | Typed the query (`pool.query<Counts>`)                                                                                                                                                      |
+| 7   | The warehouse-filter query plan showed Bitmap Scan + Sort, not an index scan                                                                                                                                 | Reading `EXPLAIN`                                                                                                                              | Not a bug: planner choice on 20 rows. With bitmap scans off it uses `Index Only Scan Backward`. Noted in DECISIONS to re-check at realistic volume                                          |
+
+**Known temporary duplication:** the seed test has its own copy of the transition list and routing rule, because the real functions arrive in Phase 3. Phase 3's done-criteria now includes replacing them.
+
+**Verified by (all on Node v24.23.0):**
+
+- **Migrations:** up → down `--all` → up on **both** `order_tracking` and `order_tracking_test`, with the schema state printed after each step. Down leaves zero tables, no domain, no function, 0 recorded migrations. Re-running `up` is a no-op.
+- **All-or-nothing:** 5 valid migrations + 1 broken → runner fails, **zero** tables remain.
+- **Guard:** `migrate:test` pointed at the dev DB → refused, exit 1.
+- **Seed** run twice: `20 inserted` then `0 inserted, 20 skipped`; counts 3/20/27/68 both times. SQL summary shows all 7 statuses, DAL=TX/OK/LA, VER=AZ/CA/NV, OHI=9 other states.
+- **Constraint tests** assert SQLSTATE **and** constraint name: duplicate `external_order_id`, quantity 0 and negative, duplicate SKU, invalid status (orders and events), item for a missing order, NULL `from_status` on a non-initial event, second initial event, no-op event, ON DELETE RESTRICT/CASCADE, idempotency checks.
+- **Indexes:** `EXPLAIN` shows `Index Only Scan Backward` with the cursor condition inside `Index Cond`.
+- `npm test` 48/48, `typecheck`, `lint`, `build`: all exit 0 with `pipefail`.
