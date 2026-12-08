@@ -53,6 +53,38 @@ Precedence: real environment variables win over `.env`. This lets CI or producti
 > **Q: Why handle SIGTERM instead of letting the process die?**
 > A: During a deploy, the old instance gets SIGTERM. If it exits immediately, requests that are mid-flight (possibly mid-transaction) get cut off and clients see errors. Graceful shutdown lets them finish first.
 
+### Phase 1 review (self-quiz)
+
+Answer these from memory first, then check. A combined quiz over all phases happens before Phase 7.
+
+**Q1. `server.ts` creates the pool and passes it into `buildApp({ pool })` instead of `app.ts` creating its own pool from `DATABASE_URL`. What does that let tests do, and what could go wrong otherwise?**
+
+> **Model answer:** Tests choose the database. They pass a pool for `order_tracking_test`, or, as in the 503 test, a pool pointing at a dead port to simulate an outage without stopping Docker. If `app.ts` built its own pool from `DATABASE_URL`:
+>
+> - tests would silently run against the **dev** database, and later phases' tests truncate tables;
+> - you couldn't simulate a broken database;
+> - the test couldn't close the pool in `afterAll`, so open connections would keep the test process hanging.
+>
+> The caller that creates a resource is also the one that closes it.
+
+**Q2. Someone deploys with `PORT=abc` and no `DATABASE_URL`. What happens at startup, and why is that better than starting anyway?**
+
+> **Model answer:** `loadConfig()` fails validation and the process prints **both** problems at once (Zod reports every issue, not just the first), then exits with code 1 **before** listening on a port. That's better because the failure happens at deploy time, in one obvious place: the orchestrator sees the new version crash, the rollout stops, and the old version keeps serving. Starting anyway would mean a server that looks healthy but fails on the first real request with a confusing error (`NaN` port, or `pg` trying to connect to a default `localhost`).
+
+**Q3. A simpler `/health` could just return `200` without touching the database. During the Phase 1 outage drill (Postgres stopped), what would that have told the load balancer, and what would users have seen?**
+
+> **Model answer:** It would have kept saying "healthy" while every real request failed. The load balancer would keep sending users to a broken instance, they would get 500s or timeouts, and nothing would fail over or alert. Because our `/health` actually runs `SELECT 1`, it returned 503, so traffic can be moved away from the instance and monitoring can page someone.
+
+**Gap worth knowing: liveness vs readiness.** Kubernetes uses two different probes:
+
+- **Liveness** ("is the process stuck?"): if this fails, the container is **restarted**. It should _not_ check the database. Otherwise a database outage makes every pod fail liveness and restart in a loop, and restarting doesn't fix the database.
+- **Readiness** ("should I receive traffic right now?"): if this fails, the pod is taken out of the load balancer but **not** restarted. This is the right place for a dependency check.
+
+Our `/health` is a **readiness** check. A production setup would add a trivial `/livez` that returns 200 whenever the event loop is responsive.
+
+> **Q: Should your health check include the database?**
+> A: For readiness, yes: an instance that can't reach its DB shouldn't get traffic. For liveness, no: restarting the app can't fix the DB, and it would turn a DB blip into a restart storm.
+
 ---
 
 _Planned for Phase 4, written when implemented: row locking with `SELECT ... FOR UPDATE`, idempotency inside one transaction, and the cursor timestamp-precision gotcha._
